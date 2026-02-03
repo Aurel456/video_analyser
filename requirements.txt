@@ -1,3 +1,16 @@
-groq
+streamlit
+youtube-transcript-api
+google-generativeai
+langchain
+langgraph
+langchain-google-genai
+langchain-groq
+networkx
+pyvis
+yt-dlp
+pandas
 pydub
 python-dotenv
+groq
+pydantic
+imageio-ffmpeg

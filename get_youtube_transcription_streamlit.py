@@ -1,12 +1,19 @@
 import streamlit as st
-from youtube_transcript_api import YouTubeTranscriptApi
-from youtube_transcript_api.formatters import TextFormatter, SRTFormatter, JSONFormatter, WebVTTFormatter
 import pandas as pd
 import re
+import os
+from dotenv import load_dotenv
+from src.transcription import get_transcription, extract_video_id
+from src.graph_manager import KnowledgeGraphManager
+from src.agent import create_agent
+from langchain_core.messages import HumanMessage, AIMessage
+import streamlit.components.v1 as components
+
+load_dotenv()
 
 # ------------------ CONFIGURATION ------------------
 st.set_page_config(
-    page_title="YouTube Transcript Viewer Pro",
+    page_title="YouTube Knowledge Hub",
     page_icon="🎬",
     layout="wide",
     initial_sidebar_state="expanded"
@@ -47,34 +54,10 @@ st.markdown("""
     padding: 15px;
     margin-top: 10px;
 }
-.transcript-container::-webkit-scrollbar {
-    width: 8px;
-}
-.transcript-container::-webkit-scrollbar-track {
-    background: #f1f1f1;
-    border-radius: 4px;
-}
-.transcript-container::-webkit-scrollbar-thumb {
-    background: #888;
-    border-radius: 4px;
-}
 </style>
 """, unsafe_allow_html=True)
 
 # ------------------ HELPER FUNCTIONS ------------------
-@st.cache_data(show_spinner=False)
-def extract_video_id(url: str) -> str | None:
-    """Extract YouTube video ID from various URL formats."""
-    patterns = [
-        r'(?:v=|\/)([\w-]{11})(?:\?|&|$)',
-        r'youtu\.be\/([\w-]{11})',
-        r'embed\/([\w-]{11})',
-    ]
-    for pattern in patterns:
-        if match := re.search(pattern, url):
-            return match.group(1)
-    return None
-
 def format_timestamp(seconds: float) -> str:
     """Convert seconds to H:MM:SS or M:SS format."""
     hours, remainder = divmod(int(seconds), 3600)
@@ -82,23 +65,50 @@ def format_timestamp(seconds: float) -> str:
     return f"{hours}:{minutes:02d}:{secs:02d}" if hours > 0 else f"{minutes:02d}:{secs:02d}"
 
 # ------------------ SESSION STATE ------------------
-# Initialize session state attributes
-if 'transcript_df' not in st.session_state:
-    st.session_state.transcript_df = None
+if 'transcript_data' not in st.session_state:
+    st.session_state.transcript_data = None
 if 'video_id' not in st.session_state:
     st.session_state.video_id = None
-if 'full_text' not in st.session_state:
-    st.session_state.full_text = None
-if 'fetched_transcript' not in st.session_state:
-    st.session_state.fetched_transcript = None
-if 'plain_text' not in st.session_state:
-    st.session_state.plain_text = None
+if 'graph_manager' not in st.session_state:
+    st.session_state.graph_manager = KnowledgeGraphManager()
+if 'chat_history' not in st.session_state:
+    st.session_state.chat_history = []
+
+graph_manager = st.session_state.graph_manager
+
+# ------------------ SIDEBAR ------------------
+with st.sidebar:
+    st.title("⚙️ Settings")
+    transcription_method = st.selectbox(
+        "Transcription Method",
+        ["YouTube Captions", "Gemini 1.5 Flash", "Groq Whisper"],
+        index=0
+    )
+
+    extraction_model = st.selectbox(
+        "Graph Extraction Model",
+        ["Groq (Llama 3 70B)", "Gemini 1.5 Flash"]
+    )
+
+    chat_model = st.selectbox(
+        "Chatbot Model",
+        ["Groq (Llama 3 70B)", "Gemini 1.5 Flash"]
+    )
+
+    st.markdown("---")
+    google_api_key = st.text_input("Google API Key", value=os.getenv("GOOGLE_API_KEY", ""), type="password")
+    groq_api_key = st.text_input("Groq API Key", value=os.getenv("GROQ_API_KEY", ""), type="password")
+
+    if st.button("🗑️ Clear Global Graph"):
+        if os.path.exists("data/knowledge_graph.json"):
+            os.remove("data/knowledge_graph.json")
+        st.session_state.graph_manager = KnowledgeGraphManager()
+        st.rerun()
 
 # ------------------ MAIN UI ------------------
-st.title("🎬 YouTube Transcript Viewer Pro")
-st.subheader("Extract, search & copy YouTube transcripts instantly")
+st.title("🎬 YouTube Knowledge Hub")
+st.subheader("Extract transcription and build knowledge graph from videos")
 
-# URL input with fetch button
 col_url, col_btn = st.columns([3, 1])
 with col_url:
     video_url = st.text_input(
@@ -107,223 +117,145 @@ with col_url:
         label_visibility="collapsed"
     )
 with col_btn:
-    fetch_clicked = st.button("🚀 Fetch Transcript", type="primary", use_container_width=True)
+    fetch_clicked = st.button("🚀 Process Video", type="primary", use_container_width=True)
 
-# Process URL and fetch transcript
 if fetch_clicked and video_url:
     video_id = extract_video_id(video_url)
-    
     if not video_id:
-        st.error("❌ Invalid YouTube URL format. Please check your link.")
-        st.stop()
+        st.error("❌ Invalid YouTube URL")
     else:
         st.session_state.video_id = video_id
         
-        # Video preview card
-        with st.container():
-            col_thumb, col_info = st.columns([1, 3])
-            
-            with col_thumb:
-                st.image(
-                    f"https://img.youtube.com/vi/{video_id}/maxresdefault.jpg",
-                    use_container_width=True
-                )
-            
-            with col_info:
-                st.info(f"**Video ID:** `{video_id}`")
-                st.link_button(
-                    "▶️ Open on YouTube",
-                    f"https://www.youtube.com/watch?v={video_id}",
-                    use_container_width=True
-                )
+        method_map = {
+            "YouTube Captions": "youtube",
+            "Gemini 1.5 Flash": "gemini",
+            "Groq Whisper": "groq"
+        }
+        ext_model_map = {
+            "Groq (Llama 3 70B)": "groq",
+            "Gemini 1.5 Flash": "gemini"
+        }
         
-        # Fetch transcript with language selection
         try:
-            with st.spinner("⏳ Fetching transcript..."):
-                transcript_list = YouTubeTranscriptApi().list(video_id)
-                
-                # Language selection
-                languages = {t.language_code: t.language for t in transcript_list}
-                if not languages:
-                    st.error("❌ No transcripts available for this video.")
-                    st.stop()
-                
-                selected_lang = st.selectbox(
-                    "🌐 Select Language:",
-                    options=list(languages.keys()),
-                    format_func=lambda x: f"{languages[x]} ({x})",
-                    key="lang_selector"
+            with st.spinner(f"⏳ Transcribing using {transcription_method}..."):
+                data = get_transcription(
+                    video_url,
+                    method=method_map[transcription_method],
+                    google_api_key=google_api_key,
+                    groq_api_key=groq_api_key
                 )
+                st.session_state.transcript_data = data
+
+            with st.spinner(f"⏳ Extracting Knowledge Graph..."):
+                model_name = ext_model_map[extraction_model]
+                api_key = groq_api_key if model_name == "groq" else google_api_key
+                entries = graph_manager.extract_knowledge(data['text'], model_name=model_name, api_key=api_key)
+                graph_manager.add_knowledge(entries, video_id, video_url)
                 
-                transcript = transcript_list.find_transcript([selected_lang])
-                
-                # Translation option
-                if selected_lang != "en" and "en" in languages:
-                    if st.checkbox("🌐 Translate to English"):
-                        transcript = transcript.translate("en")
-                
-                # Fetch data
-                fetched_transcript = transcript.fetch()
-                df = pd.DataFrame(fetched_transcript.to_raw_data())
-                df["timestamp"] = df["start"].apply(format_timestamp)
-                df["duration"] = df["duration"].round(2)
-                
-                # Store both DataFrame and fetched transcript object
-                st.session_state.transcript_df = df
-                st.session_state.fetched_transcript = fetched_transcript
-                st.session_state.full_text = "\n\n".join([
-                    f"[{row['timestamp']}] {row['text']}"
-                    for _, row in df.iterrows()
-                ])
-                
-                # NEW: Store plain text without timestamps
-                st.session_state.plain_text = " ".join(df["text"].tolist())
-                
-                st.success("✅ Transcript loaded successfully!")
-                
+            st.success(f"✅ Transcription and Knowledge Extraction complete! Added {len(entries)} entries.")
         except Exception as e:
             st.error(f"❌ Error: {e}")
-            st.stop()
 
-# ------------------ TRANSCRIPT DISPLAY ------------------
-if st.session_state.transcript_df is not None:
-    df = st.session_state.transcript_df
-    
-    # Statistics bar
-    st.markdown("---")
-    col1, col2, col3 = st.columns(3)
-    
-    total_duration = df["duration"].sum()
-    total_words = df["text"].str.split().str.len().sum()
-    
-    with col1:
-        st.metric("📝 Segments", len(df))
-    with col2:
-        st.metric("⏱️ Duration", format_timestamp(total_duration))
-    with col3:
-        st.metric("🎯 Words", f"{total_words:,}")
-    
-    # Search functionality
-    st.markdown("---")
-    search_query = st.text_input(
-        "🔍 Search transcript",
-        placeholder="Type keywords to filter..."
-    )
-    
-    # NEW: Copy plain text transcript (no timestamps)
-    with st.expander("📄 Copy Plain Text Transcript", expanded=False):
-        st.text_area(
-            "Plain transcript without timestamps",
-            st.session_state.plain_text,
-            height=300,
-            label_visibility="collapsed"
-        )
-        st.caption("💡 Use the copy button in the top-right corner of the text area")
-    
-    # Keep original timestamped transcript copy option
-    with st.expander("📋 Copy Full Transcript (with timestamps)", expanded=False):
-        st.text_area(
-            "Full transcript with timestamps",
-            st.session_state.full_text,
-            height=300,
-            label_visibility="collapsed"
-        )
-        st.caption("💡 Use the copy button in the top-right corner of the text area")
-    
-    # Filter based on search
-    if search_query:
-        filtered_df = df[df["text"].str.contains(search_query, case=False, na=False)]
-        st.info(f"📊 Found **{len(filtered_df)}** matching segments")
+# ------------------ TABS ------------------
+tab_transcript, tab_graph, tab_conflicts, tab_chat = st.tabs(["📄 Transcript", "🕸️ Knowledge Graph", "⚖️ Conflicts", "🤖 Chatbot"])
+
+with tab_transcript:
+    if st.session_state.transcript_data:
+        data = st.session_state.transcript_data
+        
+        col1, col2, col3 = st.columns(3)
+        total_duration = data['segments'][-1]['end'] if data['segments'] else 0
+        total_words = len(data['text'].split())
+        
+        with col1:
+            st.metric("📝 Segments", len(data['segments']))
+        with col2:
+            st.metric("⏱️ Duration", format_timestamp(total_duration))
+        with col3:
+            st.metric("🎯 Words", f"{total_words:,}")
+
+        search_query = st.text_input("🔍 Search transcript", placeholder="Type keywords...")
+        
+        st.markdown('<div class="transcript-container">', unsafe_allow_html=True)
+        for i, seg in enumerate(data['segments']):
+            text = seg['text']
+            if search_query and search_query.lower() not in text.lower():
+                continue
+
+            col_ts, col_text = st.columns([0.15, 0.85])
+            with col_ts:
+                st.markdown(f'<div class="timestamp-text">{format_timestamp(seg["start"])}</div>', unsafe_allow_html=True)
+            with col_text:
+                if search_query:
+                    text = re.sub(f"({re.escape(search_query)})", r'<span class="search-highlight">\1</span>', text, flags=re.IGNORECASE)
+                st.markdown(f'<div class="transcript-entry">{text}</div>', unsafe_allow_html=True)
+        st.markdown('</div>', unsafe_allow_html=True)
     else:
-        filtered_df = df
-    
-    # NEW: Scrollable container for transcript segments
-    st.markdown("### 📋 Transcript")
-    st.markdown('<div class="transcript-container">', unsafe_allow_html=True)
-    
-    for idx, row in filtered_df.iterrows():
-        col_ts, col_text = st.columns([0.15, 0.85])
-        
-        with col_ts:
-            st.markdown(
-                f'<div class="timestamp-text">{row["timestamp"]}</div>',
-                unsafe_allow_html=True
-            )
-        
-        with col_text:
-            text = row["text"]
-            if search_query:
-                # Highlight search terms
-                text = re.sub(
-                    f"({re.escape(search_query)})",
-                    r'<span class="search-highlight">\1</span>',
-                    text,
-                    flags=re.IGNORECASE
-                )
-            
-            st.markdown(f'<div class="transcript-entry">{text}</div>', unsafe_allow_html=True)
-            
-            # Individual segment copy button
-            if st.button(
-                "📋 Copy Segment",
-                key=f"copy_{idx}",
-                help="Click to show copyable text for this segment"
-            ):
-                segment_text = f"[{row['timestamp']}] {row['text']}"
-                st.code(segment_text, language=None)
-    
-    st.markdown('</div>', unsafe_allow_html=True)
+        st.info("👈 Enter a YouTube URL and click 'Process Video' to see the transcript.")
 
-# ------------------ EXPORT SIDEBAR ------------------
-st.sidebar.markdown("## 📤 Export Options")
-if st.session_state.transcript_df is not None and st.session_state.fetched_transcript is not None:
-    df = st.session_state.transcript_df
-    
-    format_choice = st.sidebar.selectbox(
-        "Choose Format",
-        ["Plain Text (.txt)", "SubRip (.srt)", "WebVTT (.vtt)", "JSON (.json)"]
-    )
-    
-    transcript = st.session_state.fetched_transcript
-    
-    format_map = {
-        "Plain Text (.txt)": (TextFormatter(), "text/plain", "txt"),
-        "SubRip (.srt)": (SRTFormatter(), "text/plain", "srt"),
-        "WebVTT (.vtt)": (WebVTTFormatter(), "text/vtt", "vtt"),
-        "JSON (.json)": (JSONFormatter(), "application/json", "json")
-    }
-    
-    formatter, mime_type, extension = format_map[format_choice]
-    
-    try:
-        if format_choice == "JSON (.json)":
-            formatted_data = formatter.format_transcript(transcript, indent=2)
-        else:
-            formatted_data = formatter.format_transcript(transcript)
-        
-        # Preview
-        with st.sidebar.expander("Preview"):
-            if format_choice == "JSON (.json)":
-                import json
-                preview_data = json.loads(formatted_data)
-                st.json(preview_data if len(str(preview_data)) < 500 else str(preview_data)[:500] + "...")
-            else:
-                st.code(formatted_data[:500] + "..." if len(formatted_data) > 500 else formatted_data)
-        
-        # Download button
-        st.sidebar.download_button(
-            label=f"⬇️ Download .{extension}",
-            data=formatted_data,
-            file_name=f"transcript_{st.session_state.video_id}.{extension}",
-            mime=mime_type,
-            use_container_width=True
-        )
-        
-    except Exception as e:
-        st.sidebar.error(f"Export error: {e}")
-else:
-    st.sidebar.info("👈 Fetch a transcript to enable export")
+with tab_graph:
+    st.subheader("🕸️ Global Knowledge Graph")
+    if len(graph_manager.graph.nodes) > 0:
+        html_path = graph_manager.visualize()
+        with open(html_path, 'r', encoding='utf-8') as f:
+            html_content = f.read()
+        components.html(html_content, height=600)
+    else:
+        st.info("The graph is currently empty. Process a video to extract knowledge.")
 
-# ------------------ FOOTER ------------------
-st.sidebar.markdown("---")
-st.sidebar.caption("Built with ❤️ using Streamlit")
+with tab_conflicts:
+    st.subheader("⚖️ Knowledge Conflict Resolution")
+    conflicts = graph_manager.get_conflicts()
+    if not conflicts:
+        st.success("No conflicts detected in the knowledge graph!")
+    else:
+        for i, conflict in enumerate(conflicts):
+            with st.expander(f"Conflict: {conflict['subject']} - {conflict['relation']}"):
+                st.write("The following different values were found:")
+                for occ in conflict['occurrences']:
+                    col_occ, col_btn_rec = st.columns([4, 1])
+                    with col_occ:
+                        st.markdown(f"**Value:** {occ['target']}")
+                        st.markdown(f"*Fact:* {occ['fact']}")
+                        st.markdown(f"*Source:* [{occ['video_id']}]({occ['source_url']})")
+                    with col_btn_rec:
+                        if st.button("Choose this", key=f"choose_{i}_{occ['video_id']}"):
+                            graph_manager.reconcile_conflict(conflict['subject'], conflict['relation'], occ['target'], occ['video_id'])
+                            st.success("Conflict resolved! Graph updated.")
+                            st.rerun()
+
+with tab_chat:
+    st.subheader("🤖 Knowledge Agent")
+
+    for msg in st.session_state.chat_history:
+        with st.chat_message("user" if isinstance(msg, HumanMessage) else "assistant"):
+            st.write(msg.content)
+
+    if prompt := st.chat_input("Ask about the videos..."):
+        st.session_state.chat_history.append(HumanMessage(content=prompt))
+        with st.chat_message("user"):
+            st.write(prompt)
+
+        with st.chat_message("assistant"):
+            with st.spinner("Thinking..."):
+                agent = create_agent(graph_manager)
+
+                chat_model_name = "groq" if "Groq" in chat_model else "gemini"
+                api_key = groq_api_key if chat_model_name == "groq" else google_api_key
+
+                if not api_key:
+                    st.error("API Key missing for selected chat model!")
+                else:
+                    inputs = {
+                        "messages": st.session_state.chat_history,
+                        "model_name": chat_model_name,
+                        "api_key": api_key,
+                        "context": ""
+                    }
+                    result = agent.invoke(inputs)
+                    response_msg = result['messages'][-1]
+                    st.session_state.chat_history.append(response_msg)
+                    st.write(response_msg.content)
+                    if result.get('context'):
+                        with st.expander("Retrieved Context from Graph"):
+                            st.write(result['context'])
